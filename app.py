@@ -126,6 +126,25 @@ def mask_email(email: str) -> str:
     return f"{user[:2]}***{user[-1]}@{domain}"
 
 
+def email_search_clause(query: str):
+    """Kembalikan (kondisi SQL, parameter) untuk pencarian email.
+    - Jika ada '@' -> cocok persis dengan email lengkap.
+    - Jika tanpa '@' -> cocok persis dengan bagian sebelum '@' (domain apa pun)."""
+    if "@" in query:
+        return "(email = ?)", [query]
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "(email LIKE ? ESCAPE '\\')", [f"{escaped}@%"]
+
+
+def email_matches(row_email: str, query: str) -> bool:
+    """Apakah email di database cocok dengan input pencarian (lengkap atau hanya nama depan)."""
+    if not query or not row_email:
+        return False
+    if "@" in query:
+        return row_email == query
+    return row_email.split("@", 1)[0] == query
+
+
 def process_uploaded_csv(uploaded_file):
     """Membaca dan membersihkan file CSV mentah JLC (mendukung cp1252 / latin1 / utf-8)"""
     df = None
@@ -428,7 +447,7 @@ def info_row(label: str, value_html: str) -> str:
 
 def render_member_card(row, norm_p: str, norm_e: str, idx: int, privacy_mode: bool):
     phone_match = bool(norm_p and (row["phone_primary"] == norm_p or row["phone_secondary"] == norm_p))
-    email_match = bool(norm_e and row["email"] == norm_e)
+    email_match = email_matches(row["email"], norm_e)
 
     if norm_p and norm_e:
         if phone_match and email_match:
@@ -602,7 +621,7 @@ if menu == MENU_VERIFY:
                                       placeholder="Contoh: 085715020650 atau +62857…",
                                       key=f"in_phone_{nonce}")
         input_email = col2.text_input("Alamat Email",
-                                      placeholder="Contoh: pelanggan@gmail.com",
+                                      placeholder="Contoh: pelanggan@gmail.com atau cukup: pelanggan",
                                       key=f"in_email_{nonce}")
         b1, b2 = st.columns([3, 1])
         submitted = b1.form_submit_button("🔍 Cek Status Member", type="primary")
@@ -636,8 +655,9 @@ if menu == MENU_VERIFY:
             conditions.append("(phone_primary = ? OR phone_secondary = ?)")
             params.extend([norm_p, norm_p])
         if norm_e:
-            conditions.append("(email = ?)")
-            params.append(norm_e)
+            clause, clause_params = email_search_clause(norm_e)
+            conditions.append(clause)
+            params.extend(clause_params)
         results = conn.execute(f"SELECT * FROM members WHERE {' OR '.join(conditions)}", params).fetchall()
         conn.close()
 
@@ -661,7 +681,7 @@ if menu == MENU_VERIFY:
                 reg_name = r2.text_input("Nama Lengkap Pelanggan *")
                 r3, r4 = st.columns(2, gap="large")
                 reg_phone = r3.text_input("Nomor Telepon", value=norm_p)
-                reg_email = r4.text_input("Alamat Email", value=norm_e)
+                reg_email = r4.text_input("Alamat Email", value=norm_e if "@" in norm_e else "")
                 r5, r6 = st.columns(2, gap="large")
                 reg_city = r5.text_input("Kota", value="CKR")
                 reg_addr = r6.text_input("Alamat Singkat")
