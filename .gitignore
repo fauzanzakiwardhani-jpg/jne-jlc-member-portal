@@ -1,0 +1,15 @@
+# Database & Data Sensitif JLC (JANGAN DI-PUSH KE GITHUB)
+*.db
+*.sqlite
+*.sqlite3
+*.csv
+
+# File Secrets & Environment
+.streamlit/secrets.toml
+.env
+
+# Python Cache & Virtual Environment
+__pycache__/
+*.py[cod]
+venv/
+.venv/
