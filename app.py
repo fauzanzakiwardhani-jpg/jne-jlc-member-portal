@@ -126,6 +126,20 @@ def mask_email(email: str) -> str:
     return f"{user[:2]}***{user[-1]}@{domain}"
 
 
+MIN_PHONE_DIGITS = 6   # minimal digit agar pencarian sebagian tidak terlalu luas
+MAX_RESULTS = 20       # batas kartu hasil yang ditampilkan
+
+
+def phone_flags(row, query: str):
+    """Kembalikan (cocok_persis, cocok_awalan) untuk nomor HP pada satu baris member."""
+    if not query:
+        return False, False
+    phones = [row["phone_primary"] or "", row["phone_secondary"] or ""]
+    exact = query in phones
+    partial = (not exact) and any(ph.startswith(query) for ph in phones)
+    return exact, partial
+
+
 def email_search_clause(query: str):
     """Kembalikan (kondisi SQL, parameter) untuk pencarian email.
     - Jika ada '@' -> cocok persis dengan email lengkap.
@@ -446,7 +460,8 @@ def info_row(label: str, value_html: str) -> str:
 
 
 def render_member_card(row, norm_p: str, norm_e: str, idx: int, privacy_mode: bool):
-    phone_match = bool(norm_p and (row["phone_primary"] == norm_p or row["phone_secondary"] == norm_p))
+    ph_exact, ph_partial = phone_flags(row, norm_p)
+    phone_match = ph_exact or ph_partial
     email_match = email_matches(row["email"], norm_e)
 
     if norm_p and norm_e:
@@ -456,6 +471,8 @@ def render_member_card(row, norm_p: str, norm_e: str, idx: int, privacy_mode: bo
             match_pill = '<span class="pill amber">Cocok No. HP saja (email berbeda)</span>'
         else:
             match_pill = '<span class="pill amber">Cocok Email saja (No. HP berbeda)</span>'
+    elif ph_partial:
+        match_pill = '<span class="pill blue">Cocok sebagian (awalan No. HP)</span>'
     else:
         match_pill = '<span class="pill green">Terverifikasi</span>'
 
@@ -618,7 +635,7 @@ if menu == MENU_VERIFY:
     with st.form("search_form", clear_on_submit=False):
         col1, col2 = st.columns(2, gap="large")
         input_phone = col1.text_input("Nomor Telepon / WhatsApp",
-                                      placeholder="Contoh: 085715020650 atau +62857…",
+                                      placeholder="Contoh: 085715020650 atau cukup 0857150",
                                       key=f"in_phone_{nonce}")
         input_email = col2.text_input("Alamat Email",
                                       placeholder="Contoh: pelanggan@gmail.com atau cukup: pelanggan",
@@ -638,6 +655,9 @@ if menu == MENU_VERIFY:
         if not p and not e:
             st.session_state.search = None
             st.warning("Harap isi minimal **Nomor Telepon** atau **Alamat Email** terlebih dahulu.")
+        elif p and len(p) < MIN_PHONE_DIGITS:
+            st.session_state.search = None
+            st.warning(f"Nomor telepon minimal **{MIN_PHONE_DIGITS} digit** agar hasil pencarian tidak terlalu banyak.")
         else:
             st.session_state.search = (p, e)
 
@@ -651,21 +671,36 @@ if menu == MENU_VERIFY:
 
         conn = get_connection()
         conditions, params = [], []
+        order_sql, order_params = "", []
         if norm_p:
-            conditions.append("(phone_primary = ? OR phone_secondary = ?)")
-            params.extend([norm_p, norm_p])
+            conditions.append("(phone_primary LIKE ? OR phone_secondary LIKE ?)")
+            params.extend([f"{norm_p}%", f"{norm_p}%"])
+            order_sql = " ORDER BY (phone_primary = ? OR phone_secondary = ?) DESC"
+            order_params = [norm_p, norm_p]
         if norm_e:
             clause, clause_params = email_search_clause(norm_e)
             conditions.append(clause)
             params.extend(clause_params)
-        results = conn.execute(f"SELECT * FROM members WHERE {' OR '.join(conditions)}", params).fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM members WHERE {' OR '.join(conditions)}{order_sql} LIMIT ?",
+            params + order_params + [MAX_RESULTS + 1],
+        ).fetchall()
         conn.close()
+
+        # Jika ada yang cocok persis dengan nomor lengkap, sembunyikan yang hanya cocok awalan nomor
+        if norm_p and any(phone_flags(r, norm_p)[0] for r in rows):
+            rows = [r for r in rows if phone_flags(r, norm_p)[0] or email_matches(r["email"], norm_e)]
+        truncated = len(rows) > MAX_RESULTS
+        results = rows[:MAX_RESULTS]
 
         st.markdown("<div style='height:.6rem'></div>", unsafe_allow_html=True)
 
         if results:
-            st.markdown(f'<div class="banner ok">✅ Ditemukan {len(results)} akun JLC yang cocok</div>',
-                        unsafe_allow_html=True)
+            if truncated:
+                banner = f"✅ Ditemukan lebih dari {MAX_RESULTS} akun. Menampilkan {MAX_RESULTS} teratas, lengkapi nomor agar lebih spesifik"
+            else:
+                banner = f"✅ Ditemukan {len(results)} akun JLC yang cocok"
+            st.markdown(f'<div class="banner ok">{banner}</div>', unsafe_allow_html=True)
             for idx, row in enumerate(results, start=1):
                 render_member_card(row, norm_p, norm_e, idx, privacy_mode)
         else:
@@ -680,7 +715,7 @@ if menu == MENU_VERIFY:
                                          value=f"#NEW-{datetime.now().strftime('%y%m%d%H%M')}")
                 reg_name = r2.text_input("Nama Lengkap Pelanggan *")
                 r3, r4 = st.columns(2, gap="large")
-                reg_phone = r3.text_input("Nomor Telepon", value=norm_p)
+                reg_phone = r3.text_input("Nomor Telepon", value=norm_p if is_valid_phone(norm_p) else "")
                 reg_email = r4.text_input("Alamat Email", value=norm_e if "@" in norm_e else "")
                 r5, r6 = st.columns(2, gap="large")
                 reg_city = r5.text_input("Kota", value="CKR")
