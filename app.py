@@ -4,6 +4,7 @@ import sqlite3
 from datetime import datetime
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
 # ==========================================
 # KONFIGURASI HALAMAN & DATABASE
@@ -92,8 +93,8 @@ def mask_email(email: str) -> str:
     return f"{user[:2]}***{user[-1]}@{domain}"
 
 
-MIN_NAME_CHARS = 1  # bisa mencari mulai dari 1 huruf (misal: "f")
-MAX_RESULTS = 20    # batas kartu hasil yang ditampilkan
+MIN_NAME_CHARS = 1
+MAX_RESULTS = 20
 
 
 def escape_like(val: str) -> str:
@@ -101,9 +102,6 @@ def escape_like(val: str) -> str:
 
 
 def email_search_clause(query: str):
-    """Kembalikan (kondisi SQL, parameter) untuk pencarian email.
-    - Jika ada '@' -> cocok persis dengan email lengkap.
-    - Jika tanpa '@' -> cocok persis dengan bagian sebelum '@' (domain apa pun)."""
     if "@" in query:
         return "(email = ?)", [query]
     escaped = escape_like(query)
@@ -157,7 +155,6 @@ def matches_db_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
 
 
 def process_uploaded_csv(uploaded_file):
-    """Membaca dan membersihkan file CSV mentah JLC (hanya No Kartu, Nama, dan Email)"""
     df = None
     used_encoding = "utf-8"
 
@@ -209,7 +206,6 @@ def process_uploaded_csv(uploaded_file):
 
 
 def upsert_members(clean_df: pd.DataFrame) -> int:
-    """Menyimpan hasil bersih ke SQLite (Insert baru atau Update jika Card No sudah ada)"""
     conn = get_connection()
     cur = conn.cursor()
     cols = ["card_no", "full_name", "email", "updated_at"]
@@ -228,6 +224,43 @@ def upsert_members(clean_df: pd.DataFrame) -> int:
     count = len(clean_df)
     conn.close()
     return count
+
+
+def enable_instant_typing():
+    """Membuat st.text_input otomatis mengirim hasil saat mengetik tanpa perlu tekan Enter."""
+    components.html(
+        """
+        <script>
+        const doc = window.parent.document;
+        function attachLiveSearch() {
+            const inputs = doc.querySelectorAll('input[type="text"]');
+            inputs.forEach((inp) => {
+                if (inp.dataset.liveAttached) return;
+                inp.dataset.liveAttached = "true";
+                let timer = null;
+                inp.addEventListener("input", () => {
+                    clearTimeout(timer);
+                    timer = setTimeout(() => {
+                        const enterEvt = new KeyboardEvent("keydown", {
+                            bubbles: true,
+                            cancelable: true,
+                            key: "Enter",
+                            code: "Enter",
+                            keyCode: 13,
+                            which: 13
+                        });
+                        inp.dispatchEvent(enterEvt);
+                    }, 300);
+                });
+            });
+        }
+        attachLiveSearch();
+        new MutationObserver(attachLiveSearch).observe(doc.body, { childList: true, subtree: true });
+        </script>
+        """,
+        height=0,
+        width=0,
+    )
 
 
 # ==========================================
@@ -463,7 +496,6 @@ def render_member_card(row, norm_n: str, norm_e: str, idx: int, privacy_mode: bo
                     )
                     conn.commit()
                     conn.close()
-                    st.session_state.search = (nn_, ne_)
                     st.session_state.flash = f"Data **{nn_}** berhasil diperbarui."
                     st.rerun()
 
@@ -486,7 +518,7 @@ def render_stepper(step: int):
 init_db()
 st.markdown(APP_CSS, unsafe_allow_html=True)
 
-for key, default in {"role": None, "search": None, "flash": None, "form_nonce": 0}.items():
+for key, default in {"role": None, "flash": None, "form_nonce": 0}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -566,54 +598,38 @@ with st.sidebar:
     st.divider()
     if st.button("🔒 Keluar / Kunci Layar"):
         st.session_state.role = None
-        st.session_state.search = None
         st.rerun()
 
 # ==========================================
-# HALAMAN 1: VERIFIKASI MEMBER (NAMA & EMAIL)
+# HALAMAN 1: VERIFIKASI MEMBER (LIVE SEARCH TANPA ENTER)
 # ==========================================
 if menu == MENU_VERIFY:
     page_header("🔍", "Verifikasi Status Member JLC",
-                "Masukkan nama dan/atau alamat email pelanggan untuk mengecek keanggotaan JLC.")
+                "Ketik nama dan/atau alamat email pelanggan — hasil langsung muncul tanpa tekan Enter.")
+    enable_instant_typing()
 
     nonce = st.session_state.form_nonce
-    with st.form("search_form", clear_on_submit=False):
+    with st.container(border=True):
         col1, col2 = st.columns(2, gap="large")
         input_name = col1.text_input(
             "Nama Pelanggan",
-            placeholder="Contoh: F, FAUZAN, atau sebagian nama",
+            placeholder="Ketik huruf/nama (misal: f atau fauzan)...",
             key=f"in_name_{nonce}"
         )
         input_email = col2.text_input(
             "Alamat Email",
-            placeholder="Contoh: pelanggan@gmail.com atau cukup: pelanggan",
+            placeholder="Ketik email atau nama depan email...",
             key=f"in_email_{nonce}"
         )
-        b1, b2 = st.columns([3, 1])
-        submitted = b1.form_submit_button("🔍 Cek Status Member", type="primary")
-        cleared = b2.form_submit_button("Bersihkan")
+        if st.button("🧹 Bersihkan Pencarian"):
+            st.session_state.flash = None
+            st.session_state.form_nonce += 1
+            st.rerun()
 
-    if cleared:
-        st.session_state.search = None
-        st.session_state.flash = None
-        st.session_state.form_nonce += 1
-        st.rerun()
+    norm_n = normalize_name_query(input_name)
+    norm_e = normalize_email(input_email)
 
-    if submitted:
-        n, e = normalize_name_query(input_name), normalize_email(input_email)
-        if not n and not e:
-            st.session_state.search = None
-            st.warning("Harap isi minimal **Nama Pelanggan** atau **Alamat Email** terlebih dahulu.")
-        elif n and not e and len(n) < MIN_NAME_CHARS:
-            st.session_state.search = None
-            st.warning(f"Pencarian nama minimal **{MIN_NAME_CHARS} huruf**.")
-        else:
-            st.session_state.search = (n, e)
-
-    search = st.session_state.search
-    if search:
-        norm_n, norm_e = search
-
+    if norm_n or norm_e:
         if st.session_state.flash:
             st.success(st.session_state.flash)
             st.session_state.flash = None
@@ -658,7 +674,7 @@ if menu == MENU_VERIFY:
 
         if results:
             if truncated:
-                banner = f"✅ Ditemukan lebih dari {MAX_RESULTS} akun. Menampilkan {MAX_RESULTS} teratas, lengkapi nama atau email agar lebih spesifik"
+                banner = f"✅ Ditemukan lebih dari {MAX_RESULTS} akun. Menampilkan {MAX_RESULTS} teratas, lanjutkan mengetik agar lebih spesifik"
             else:
                 banner = f"✅ Ditemukan {len(results)} akun JLC yang cocok"
             st.markdown(f'<div class="banner ok">{banner}</div>', unsafe_allow_html=True)
@@ -691,14 +707,13 @@ if menu == MENU_VERIFY:
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }])
                         upsert_members(new_df)
-                        st.session_state.search = (name_final, email_final)
                         st.session_state.flash = f"Member **{name_final}** berhasil didaftarkan dengan nomor `{card_final}`."
                         st.rerun()
     else:
         st.markdown(compact("""
             <div class="empty-state"><div class="es-icon">🪪</div>
-            <div><b>Belum ada pencarian</b></div>
-            <div>Isi nama atau alamat email pelanggan di atas, lalu tekan <b>Cek Status Member</b>.</div></div>"""),
+            <div><b>Mulai ketik untuk mencari</b></div>
+            <div>Ketik huruf atau nama pelanggan di atas — hasil langsung muncul otomatis.</div></div>"""),
             unsafe_allow_html=True)
 
 # ==========================================
@@ -770,7 +785,8 @@ elif menu == MENU_DB:
         st.error("⛔ Akses ditolak. Halaman ini hanya dapat diakses oleh Koordinator.")
         st.stop()
 
-    page_header("📋", "Daftar Seluruh Member JLC", "Cari member yang berawalan atau mengandung huruf/kata kunci yang dimasukkan.")
+    page_header("📋", "Daftar Seluruh Member JLC", "Ketik huruf/kata kunci — hasil langsung terfilter otomatis tanpa Enter.")
+    enable_instant_typing()
 
     conn = get_connection()
     df_all = pd.read_sql_query(
@@ -796,8 +812,8 @@ elif menu == MENU_DB:
 
         st.markdown("<div style='height:.6rem'></div>", unsafe_allow_html=True)
         filter_text = st.text_input(
-            "Cari member (ketik huruf/kata kunci lalu tekan Enter)",
-            placeholder="Contoh: f (muncul yang berawalan f di atas, lalu yang mengandung f)",
+            "Cari member",
+            placeholder="Ketik huruf/kata kunci (misal: f) — otomatis memfilter tanpa Enter...",
         )
 
         df_show = matches_db_query(df_all, filter_text) if filter_text else df_all
@@ -832,3 +848,4 @@ elif menu == MENU_DB:
             file_name=f"Member_JLC_Clean_{datetime.now().strftime('%Y%m%d')}.csv",
             mime="text/csv",
         )
+        
