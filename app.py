@@ -92,7 +92,7 @@ def mask_email(email: str) -> str:
     return f"{user[:2]}***{user[-1]}@{domain}"
 
 
-MIN_NAME_CHARS = 3  # minimal karakter pencarian nama agar hasil tidak terlalu luas
+MIN_NAME_CHARS = 1  # bisa mencari mulai dari 1 huruf (misal: "f")
 MAX_RESULTS = 20    # batas kartu hasil yang ditampilkan
 
 
@@ -122,6 +122,38 @@ def email_matches(row_email: str, query: str) -> bool:
     if "@" in query:
         return row_email == query
     return row_email.split("@", 1)[0] == query
+
+
+def matches_db_query(df: pd.DataFrame, query: str) -> pd.DataFrame:
+    """Memfilter dataframe: prioritaskan yang berawalan kata kunci di urutan atas, lalu yang mengandung kata kunci."""
+    q = query.strip().upper()
+    if not q:
+        return df
+
+    names = df["full_name"].fillna("").str.upper()
+    cards = df["card_no"].fillna("").str.upper()
+    emails = df["email"].fillna("").str.upper()
+    email_users = emails.str.split("@").str[0]
+
+    q_card = q if q.startswith("#") else f"#{q}"
+    match_prefix = (
+        names.str.startswith(q)
+        | email_users.str.startswith(q)
+        | cards.str.startswith(q)
+        | cards.str.startswith(q_card)
+    )
+
+    match_contains = (
+        names.str.contains(q, regex=False)
+        | email_users.str.contains(q, regex=False)
+        | cards.str.contains(q, regex=False)
+    )
+
+    combined_mask = match_prefix | match_contains
+    scored = df[combined_mask].copy()
+    scored["_rank"] = match_prefix[combined_mask].astype(int)
+
+    return scored.sort_values(by=["_rank", "full_name"], ascending=[False, True]).drop(columns=["_rank"])
 
 
 def process_uploaded_csv(uploaded_file):
@@ -549,7 +581,7 @@ if menu == MENU_VERIFY:
         col1, col2 = st.columns(2, gap="large")
         input_name = col1.text_input(
             "Nama Pelanggan",
-            placeholder="Contoh: FAUZAN ZAKI atau cukup sebagian nama",
+            placeholder="Contoh: F, FAUZAN, atau sebagian nama",
             key=f"in_name_{nonce}"
         )
         input_email = col2.text_input(
@@ -574,7 +606,7 @@ if menu == MENU_VERIFY:
             st.warning("Harap isi minimal **Nama Pelanggan** atau **Alamat Email** terlebih dahulu.")
         elif n and not e and len(n) < MIN_NAME_CHARS:
             st.session_state.search = None
-            st.warning(f"Pencarian nama minimal **{MIN_NAME_CHARS} huruf** agar hasil tidak terlalu banyak.")
+            st.warning(f"Pencarian nama minimal **{MIN_NAME_CHARS} huruf**.")
         else:
             st.session_state.search = (n, e)
 
@@ -603,12 +635,12 @@ if menu == MENU_VERIFY:
         if norm_n and norm_e:
             escaped_n = escape_like(norm_n)
             e_clause, e_params = email_search_clause(norm_e)
-            order_sql = f" ORDER BY (UPPER(full_name) LIKE ? ESCAPE '\\' AND {e_clause}) DESC, (UPPER(full_name) = ?) DESC"
-            order_params = [f"%{escaped_n}%"] + e_params + [norm_n]
+            order_sql = f" ORDER BY (UPPER(full_name) LIKE ? ESCAPE '\\' AND {e_clause}) DESC, (UPPER(full_name) LIKE ? ESCAPE '\\') DESC"
+            order_params = [f"%{escaped_n}%"] + e_params + [f"{escaped_n}%"]
         elif norm_n:
             escaped_n = escape_like(norm_n)
-            order_sql = " ORDER BY (UPPER(full_name) = ?) DESC, (UPPER(full_name) LIKE ? ESCAPE '\\') DESC"
-            order_params = [norm_n, f"{escaped_n}%"]
+            order_sql = " ORDER BY (UPPER(full_name) LIKE ? ESCAPE '\\') DESC, UPPER(full_name) ASC"
+            order_params = [f"{escaped_n}%"]
 
         rows = conn.execute(
             f"SELECT * FROM members WHERE {' OR '.join(conditions)}{order_sql} LIMIT ?",
@@ -616,7 +648,6 @@ if menu == MENU_VERIFY:
         ).fetchall()
         conn.close()
 
-        # Jika keduanya diisi dan ada yang cocok keduanya, prioritaskan hanya akun yang cocok keduanya
         if norm_n and norm_e and any(name_matches(r["full_name"], norm_n) and email_matches(r["email"], norm_e) for r in rows):
             rows = [r for r in rows if name_matches(r["full_name"], norm_n) and email_matches(r["email"], norm_e)]
 
@@ -739,7 +770,7 @@ elif menu == MENU_DB:
         st.error("⛔ Akses ditolak. Halaman ini hanya dapat diakses oleh Koordinator.")
         st.stop()
 
-    page_header("📋", "Daftar Seluruh Member JLC", "Cari, tinjau, dan unduh data member (No. Kartu, Nama, dan Email).")
+    page_header("📋", "Daftar Seluruh Member JLC", "Cari member yang berawalan atau mengandung huruf/kata kunci yang dimasukkan.")
 
     conn = get_connection()
     df_all = pd.read_sql_query(
@@ -764,15 +795,12 @@ elif menu == MENU_DB:
         k3.metric("Pembaruan Terakhir", last_upd)
 
         st.markdown("<div style='height:.6rem'></div>", unsafe_allow_html=True)
-        filter_text = st.text_input("Cari member", placeholder="No. Kartu, Nama, atau Email")
+        filter_text = st.text_input(
+            "Cari member (ketik huruf/kata kunci lalu tekan Enter)",
+            placeholder="Contoh: f (muncul yang berawalan f di atas, lalu yang mengandung f)",
+        )
 
-        df_show = df_all
-        if filter_text:
-            ft = filter_text.strip()
-            mask = pd.Series(False, index=df_all.index)
-            for col in ["full_name", "card_no", "email"]:
-                mask |= df_all[col].fillna("").str.contains(ft, case=False, regex=False)
-            df_show = df_show[mask]
+        df_show = matches_db_query(df_all, filter_text) if filter_text else df_all
 
         st.caption(f"Menampilkan **{len(df_show):,}** dari **{len(df_all):,}** member")
 
