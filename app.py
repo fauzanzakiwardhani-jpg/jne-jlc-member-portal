@@ -38,6 +38,7 @@ def init_db():
             updated_at TEXT
         )
     """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_full_name ON members(full_name)")
     cur.execute("CREATE INDEX IF NOT EXISTS idx_email ON members(email)")
     conn.commit()
     conn.close()
@@ -66,6 +67,11 @@ def clean_text(val) -> str:
     return s
 
 
+def normalize_name_query(val) -> str:
+    """Menstandarkan input pencarian nama menjadi huruf kapital bersih"""
+    return clean_text(val).upper()
+
+
 def normalize_card_no(val) -> str:
     """Memastikan format Card No seragam diawali #"""
     if val is None or pd.isna(val):
@@ -86,7 +92,12 @@ def mask_email(email: str) -> str:
     return f"{user[:2]}***{user[-1]}@{domain}"
 
 
-MAX_RESULTS = 20  # batas kartu hasil yang ditampilkan
+MIN_NAME_CHARS = 3  # minimal karakter pencarian nama agar hasil tidak terlalu luas
+MAX_RESULTS = 20    # batas kartu hasil yang ditampilkan
+
+
+def escape_like(val: str) -> str:
+    return val.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def email_search_clause(query: str):
@@ -95,8 +106,22 @@ def email_search_clause(query: str):
     - Jika tanpa '@' -> cocok persis dengan bagian sebelum '@' (domain apa pun)."""
     if "@" in query:
         return "(email = ?)", [query]
-    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    escaped = escape_like(query)
     return "(email LIKE ? ESCAPE '\\')", [f"{escaped}@%"]
+
+
+def name_matches(row_name: str, query: str) -> bool:
+    if not query or not row_name:
+        return False
+    return query in row_name.upper()
+
+
+def email_matches(row_email: str, query: str) -> bool:
+    if not query or not row_email:
+        return False
+    if "@" in query:
+        return row_email == query
+    return row_email.split("@", 1)[0] == query
 
 
 def process_uploaded_csv(uploaded_file):
@@ -132,7 +157,7 @@ def process_uploaded_csv(uploaded_file):
         if not card_no:
             continue
 
-        full_name = clean_text(row.get("Name")) or "MEMBER JLC"
+        full_name = clean_text(row.get("Name")).upper() or "MEMBER JLC"
         email = normalize_email(row.get("Email Address"))
 
         if "@" in email and "." in email:
@@ -272,6 +297,8 @@ hr{border-color:var(--border) !important;}
 .pill-row{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;}
 .pill{display:inline-block;padding:3px 11px;border-radius:999px;font-size:.78rem;font-weight:650;}
 .pill.green{background:var(--ok-soft);color:var(--ok);}
+.pill.amber{background:var(--warn-soft);color:var(--warn);}
+.pill.blue{background:var(--primary-soft);color:var(--primary);}
 .info-row{display:flex;gap:14px;padding:.62rem 0;border-bottom:1px solid #EFF2F8;}
 .info-row:last-child{border-bottom:none;}
 .info-label{width:112px;flex:0 0 112px;color:var(--muted);font-size:.86rem;}
@@ -345,7 +372,22 @@ def info_row(label: str, value_html: str) -> str:
     return f'<div class="info-row"><div class="info-label">{label}</div><div class="info-value">{value_html}</div></div>'
 
 
-def render_member_card(row, idx: int, privacy_mode: bool):
+def render_member_card(row, norm_n: str, norm_e: str, idx: int, privacy_mode: bool):
+    n_match = name_matches(row["full_name"], norm_n)
+    e_match = email_matches(row["email"], norm_e)
+
+    if norm_n and norm_e:
+        if n_match and e_match:
+            match_pill = '<span class="pill green">Cocok: Nama &amp; Email</span>'
+        elif n_match:
+            match_pill = '<span class="pill amber">Cocok Nama saja (email berbeda)</span>'
+        else:
+            match_pill = '<span class="pill amber">Cocok Email saja (nama berbeda)</span>'
+    elif norm_n:
+        match_pill = '<span class="pill blue">Cocok berdasarkan Nama</span>'
+    else:
+        match_pill = '<span class="pill green">Cocok berdasarkan Email</span>'
+
     em = row["email"] or ""
     if privacy_mode and em:
         em = mask_email(em)
@@ -358,7 +400,7 @@ def render_member_card(row, idx: int, privacy_mode: bool):
                 <div class="avatar">{esc(initials(row['full_name']))}</div>
                 <div>
                     <div class="member-name">{esc(row['full_name'])}</div>
-                    <div class="pill-row"><span class="pill green">Email Terverifikasi</span></div>
+                    <div class="pill-row">{match_pill}</div>
                 </div>
             </div>"""), unsafe_allow_html=True)
 
@@ -389,7 +431,7 @@ def render_member_card(row, idx: int, privacy_mode: bool):
                     )
                     conn.commit()
                     conn.close()
-                    st.session_state.search_email = ne_
+                    st.session_state.search = (nn_, ne_)
                     st.session_state.flash = f"Data **{nn_}** berhasil diperbarui."
                     st.rerun()
 
@@ -412,7 +454,7 @@ def render_stepper(step: int):
 init_db()
 st.markdown(APP_CSS, unsafe_allow_html=True)
 
-for key, default in {"role": None, "search_email": None, "flash": None, "form_nonce": 0}.items():
+for key, default in {"role": None, "search": None, "flash": None, "form_nonce": 0}.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
@@ -492,21 +534,27 @@ with st.sidebar:
     st.divider()
     if st.button("🔒 Keluar / Kunci Layar"):
         st.session_state.role = None
-        st.session_state.search_email = None
+        st.session_state.search = None
         st.rerun()
 
 # ==========================================
-# HALAMAN 1: VERIFIKASI MEMBER (EMAIL ONLY)
+# HALAMAN 1: VERIFIKASI MEMBER (NAMA & EMAIL)
 # ==========================================
 if menu == MENU_VERIFY:
     page_header("🔍", "Verifikasi Status Member JLC",
-                "Masukkan alamat email pelanggan untuk mengecek keanggotaan JLC.")
+                "Masukkan nama dan/atau alamat email pelanggan untuk mengecek keanggotaan JLC.")
 
     nonce = st.session_state.form_nonce
     with st.form("search_form", clear_on_submit=False):
-        input_email = st.text_input(
-            "Alamat Email Pelanggan",
-            placeholder="Contoh: pelanggan@gmail.com atau cukup nama depan: pelanggan",
+        col1, col2 = st.columns(2, gap="large")
+        input_name = col1.text_input(
+            "Nama Pelanggan",
+            placeholder="Contoh: FAUZAN ZAKI atau cukup sebagian nama",
+            key=f"in_name_{nonce}"
+        )
+        input_email = col2.text_input(
+            "Alamat Email",
+            placeholder="Contoh: pelanggan@gmail.com atau cukup: pelanggan",
             key=f"in_email_{nonce}"
         )
         b1, b2 = st.columns([3, 1])
@@ -514,32 +562,63 @@ if menu == MENU_VERIFY:
         cleared = b2.form_submit_button("Bersihkan")
 
     if cleared:
-        st.session_state.search_email = None
+        st.session_state.search = None
         st.session_state.flash = None
         st.session_state.form_nonce += 1
         st.rerun()
 
     if submitted:
-        e = normalize_email(input_email)
-        if not e:
-            st.session_state.search_email = None
-            st.warning("Harap isi **Alamat Email** terlebih dahulu.")
+        n, e = normalize_name_query(input_name), normalize_email(input_email)
+        if not n and not e:
+            st.session_state.search = None
+            st.warning("Harap isi minimal **Nama Pelanggan** atau **Alamat Email** terlebih dahulu.")
+        elif n and not e and len(n) < MIN_NAME_CHARS:
+            st.session_state.search = None
+            st.warning(f"Pencarian nama minimal **{MIN_NAME_CHARS} huruf** agar hasil tidak terlalu banyak.")
         else:
-            st.session_state.search_email = e
+            st.session_state.search = (n, e)
 
-    norm_e = st.session_state.search_email
-    if norm_e:
+    search = st.session_state.search
+    if search:
+        norm_n, norm_e = search
+
         if st.session_state.flash:
             st.success(st.session_state.flash)
             st.session_state.flash = None
 
         conn = get_connection()
-        clause, clause_params = email_search_clause(norm_e)
+        conditions, params = [], []
+        order_sql, order_params = "", []
+
+        if norm_n:
+            escaped_n = escape_like(norm_n)
+            conditions.append("(UPPER(full_name) LIKE ? ESCAPE '\\')")
+            params.append(f"%{escaped_n}%")
+
+        if norm_e:
+            clause, clause_params = email_search_clause(norm_e)
+            conditions.append(clause)
+            params.extend(clause_params)
+
+        if norm_n and norm_e:
+            escaped_n = escape_like(norm_n)
+            e_clause, e_params = email_search_clause(norm_e)
+            order_sql = f" ORDER BY (UPPER(full_name) LIKE ? ESCAPE '\\' AND {e_clause}) DESC, (UPPER(full_name) = ?) DESC"
+            order_params = [f"%{escaped_n}%"] + e_params + [norm_n]
+        elif norm_n:
+            escaped_n = escape_like(norm_n)
+            order_sql = " ORDER BY (UPPER(full_name) = ?) DESC, (UPPER(full_name) LIKE ? ESCAPE '\\') DESC"
+            order_params = [norm_n, f"{escaped_n}%"]
+
         rows = conn.execute(
-            f"SELECT * FROM members WHERE {clause} LIMIT ?",
-            clause_params + [MAX_RESULTS + 1],
+            f"SELECT * FROM members WHERE {' OR '.join(conditions)}{order_sql} LIMIT ?",
+            params + order_params + [MAX_RESULTS + 1],
         ).fetchall()
         conn.close()
+
+        # Jika keduanya diisi dan ada yang cocok keduanya, prioritaskan hanya akun yang cocok keduanya
+        if norm_n and norm_e and any(name_matches(r["full_name"], norm_n) and email_matches(r["email"], norm_e) for r in rows):
+            rows = [r for r in rows if name_matches(r["full_name"], norm_n) and email_matches(r["email"], norm_e)]
 
         truncated = len(rows) > MAX_RESULTS
         results = rows[:MAX_RESULTS]
@@ -548,12 +627,12 @@ if menu == MENU_VERIFY:
 
         if results:
             if truncated:
-                banner = f"✅ Ditemukan lebih dari {MAX_RESULTS} akun. Menampilkan {MAX_RESULTS} teratas, ketik email lengkap agar lebih spesifik"
+                banner = f"✅ Ditemukan lebih dari {MAX_RESULTS} akun. Menampilkan {MAX_RESULTS} teratas, lengkapi nama atau email agar lebih spesifik"
             else:
                 banner = f"✅ Ditemukan {len(results)} akun JLC yang cocok"
             st.markdown(f'<div class="banner ok">{banner}</div>', unsafe_allow_html=True)
             for idx, row in enumerate(results, start=1):
-                render_member_card(row, idx, privacy_mode)
+                render_member_card(row, norm_n, norm_e, idx, privacy_mode)
         else:
             st.markdown('<div class="banner err">❌ Pelanggan belum terdaftar sebagai member JLC</div>',
                         unsafe_allow_html=True)
@@ -564,7 +643,7 @@ if menu == MENU_VERIFY:
                 r1, r2, r3 = st.columns(3, gap="large")
                 reg_card = r1.text_input("Nomor Kartu JLC Baru *",
                                          value=f"#NEW-{datetime.now().strftime('%y%m%d%H%M')}")
-                reg_name = r2.text_input("Nama Lengkap Pelanggan *")
+                reg_name = r2.text_input("Nama Lengkap Pelanggan *", value=norm_n)
                 reg_email = r3.text_input("Alamat Email *", value=norm_e if "@" in norm_e else "")
 
                 if st.form_submit_button("Simpan & Daftarkan Member", type="primary"):
@@ -572,22 +651,23 @@ if menu == MENU_VERIFY:
                         st.warning("Nomor Kartu, Nama Lengkap, dan Alamat Email wajib diisi.")
                     else:
                         card_final = normalize_card_no(reg_card)
+                        name_final = clean_text(reg_name).upper()
                         email_final = normalize_email(reg_email)
                         new_df = pd.DataFrame([{
                             "card_no": card_final,
-                            "full_name": clean_text(reg_name).upper(),
+                            "full_name": name_final,
                             "email": email_final,
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }])
                         upsert_members(new_df)
-                        st.session_state.search_email = email_final
-                        st.session_state.flash = f"Member **{reg_name}** berhasil didaftarkan dengan nomor `{card_final}`."
+                        st.session_state.search = (name_final, email_final)
+                        st.session_state.flash = f"Member **{name_final}** berhasil didaftarkan dengan nomor `{card_final}`."
                         st.rerun()
     else:
         st.markdown(compact("""
             <div class="empty-state"><div class="es-icon">🪪</div>
             <div><b>Belum ada pencarian</b></div>
-            <div>Isi alamat email pelanggan di atas, lalu tekan <b>Cek Status Member</b>.</div></div>"""),
+            <div>Isi nama atau alamat email pelanggan di atas, lalu tekan <b>Cek Status Member</b>.</div></div>"""),
             unsafe_allow_html=True)
 
 # ==========================================
