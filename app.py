@@ -16,11 +16,12 @@ st.set_page_config(
 )
 
 DB_PATH = "jlc_members.db"
-ADMIN_PIN = "1234"  # Ubah PIN login admin sesuai kebutuhan cabang
+ADMIN_PIN = st.secrets.get("ADMIN_PIN", "1234")  # Baca dari Secrets jika ada, default "1234"
 
 
 def get_connection():
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0, check_same_thread=False)
+    conn.execute("PRAGMA journal_mode=WAL;")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -35,11 +36,6 @@ def init_db():
             phone_primary TEXT,
             phone_secondary TEXT,
             email TEXT,
-            city TEXT,
-            address TEXT,
-            zone_name TEXT,
-            status TEXT DEFAULT 'VALID',
-            reg_date TEXT,
             updated_at TEXT
         )
     """)
@@ -141,9 +137,7 @@ def phone_flags(row, query: str):
 
 
 def email_search_clause(query: str):
-    """Kembalikan (kondisi SQL, parameter) untuk pencarian email.
-    - Jika ada '@' -> cocok persis dengan email lengkap.
-    - Jika tanpa '@' -> cocok persis dengan bagian sebelum '@' (domain apa pun)."""
+    """Kembalikan (kondisi SQL, parameter) untuk pencarian email."""
     if "@" in query:
         return "(email = ?)", [query]
     escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -160,7 +154,7 @@ def email_matches(row_email: str, query: str) -> bool:
 
 
 def process_uploaded_csv(uploaded_file):
-    """Membaca dan membersihkan file CSV mentah JLC (mendukung cp1252 / latin1 / utf-8)"""
+    """Membaca dan membersihkan file CSV mentah JLC (hanya No Kartu, Nama, No Telp, Email)"""
     df = None
     used_encoding = "utf-8"
 
@@ -203,7 +197,6 @@ def process_uploaded_csv(uploaded_file):
         if str(raw_phone).strip() != p1 and p1 != "":
             stats["phone_fixed"] += 1
 
-        # Jika Phone utama rusak/berisi teks, tetapi Mobile Phone valid -> pulihkan dari Mobile Phone
         if not is_valid_phone(p1) and is_valid_phone(p2):
             p1, p2 = p2, ""
             stats["recovered_from_mobile"] += 1
@@ -221,11 +214,6 @@ def process_uploaded_csv(uploaded_file):
             "phone_primary": p1,
             "phone_secondary": p2,
             "email": email,
-            "city": clean_text(row.get("City")),
-            "address": clean_text(row.get("Address")),
-            "zone_name": clean_text(row.get("Zone Name")),
-            "status": clean_text(row.get("Status")) or "VALID",
-            "reg_date": clean_text(row.get("Reg Date")),
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         })
 
@@ -237,22 +225,17 @@ def upsert_members(clean_df: pd.DataFrame) -> int:
     """Menyimpan hasil bersih ke SQLite (Insert baru atau Update jika Card No sudah ada)"""
     conn = get_connection()
     cur = conn.cursor()
-    records = clean_df.to_records(index=False)
+    cols = ["card_no", "full_name", "phone_primary", "phone_secondary", "email", "updated_at"]
+    records = clean_df[cols].to_records(index=False)
     sql = """
         INSERT INTO members (
-            card_no, full_name, phone_primary, phone_secondary,
-            email, city, address, zone_name, status, reg_date, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            card_no, full_name, phone_primary, phone_secondary, email, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(card_no) DO UPDATE SET
             full_name = excluded.full_name,
             phone_primary = excluded.phone_primary,
             phone_secondary = excluded.phone_secondary,
             email = excluded.email,
-            city = excluded.city,
-            address = excluded.address,
-            zone_name = excluded.zone_name,
-            status = excluded.status,
-            reg_date = excluded.reg_date,
             updated_at = excluded.updated_at
     """
     cur.executemany(sql, list(records))
@@ -275,7 +258,6 @@ APP_CSS = """
   --err:#B91C1C; --err-soft:#FDECEC;
 }
 
-/* ---------- Kerangka umum ---------- */
 .stApp{background:linear-gradient(180deg,#F4F6FB 0%,#EEF2FA 100%);}
 #MainMenu, footer, [data-testid="stDeployButton"]{visibility:hidden;}
 header[data-testid="stHeader"]{background:transparent;}
@@ -283,14 +265,12 @@ header[data-testid="stHeader"]{background:transparent;}
 h1,h2,h3{letter-spacing:-0.01em;color:var(--text);}
 p, li, label{line-height:1.55;}
 
-/* ---------- Header halaman ---------- */
 .page-header{display:flex;align-items:center;gap:16px;margin:0 0 1.4rem 0;}
 .ph-icon{width:54px;height:54px;border-radius:16px;background:var(--primary-soft);
   display:flex;align-items:center;justify-content:center;font-size:1.65rem;flex:0 0 54px;}
 .ph-title{font-size:1.7rem;font-weight:750;color:var(--text);line-height:1.2;margin:0;}
 .ph-sub{color:var(--muted);font-size:.98rem;margin:.2rem 0 0 0;}
 
-/* ---------- Sidebar ---------- */
 [data-testid="stSidebar"]{background:#FFFFFF;border-right:1px solid var(--border);}
 [data-testid="stSidebar"] .block-container, [data-testid="stSidebarUserContent"]{padding-top:1.2rem;}
 .brand{display:flex;align-items:center;gap:12px;margin-bottom:.2rem;}
@@ -323,10 +303,8 @@ p, li, label{line-height:1.55;}
 .privacy-on{background:var(--warn-soft);color:var(--warn);border-radius:10px;
   padding:.5rem .75rem;font-size:.82rem;font-weight:600;margin:.4rem 0 .2rem 0;}
 
-/* ---------- Input & tombol ---------- */
-[data-testid="stTextInput"] label p, [data-testid="stFileUploader"] label p,
-[data-testid="stSelectbox"] label p{font-weight:600;font-size:.92rem;color:var(--text);}
-[data-testid="stTextInput"] [data-baseweb="input"], [data-testid="stSelectbox"] [data-baseweb="select"] > div{
+[data-testid="stTextInput"] label p, [data-testid="stFileUploader"] label p{font-weight:600;font-size:.92rem;color:var(--text);}
+[data-testid="stTextInput"] [data-baseweb="input"]{
   border-radius:11px;border:1.5px solid #D5DBE7;background:#fff;transition:border-color .15s,box-shadow .15s;}
 [data-testid="stTextInput"] [data-baseweb="input"]:focus-within{
   border-color:var(--primary);box-shadow:0 0 0 3px rgba(29,78,216,.15);}
@@ -340,7 +318,6 @@ p, li, label{line-height:1.55;}
   box-shadow:0 4px 12px rgba(29,78,216,.18);}
 .stButton > button:active, .stFormSubmitButton > button:active{transform:translateY(1px);}
 
-/* ---------- Form, kartu, metrik ---------- */
 [data-testid="stForm"]{background:var(--card);border:1px solid var(--border);border-radius:16px;
   padding:1.4rem 1.5rem;box-shadow:0 1px 3px rgba(16,24,40,.05);}
 [data-testid="stVerticalBlockBorderWrapper"]:has(> div > [data-testid="stVerticalBlock"] .member-head){
@@ -357,7 +334,6 @@ p, li, label{line-height:1.55;}
 [data-testid="stFileUploaderDropzone"]:hover{border-color:var(--primary);background:#F7FAFF;}
 hr{border-color:var(--border) !important;}
 
-/* ---------- Kartu member ---------- */
 .member-head{display:flex;align-items:center;gap:14px;margin:.3rem 0 .6rem 0;}
 .avatar{width:52px;height:52px;flex:0 0 52px;border-radius:50%;background:var(--primary-soft);
   color:var(--primary);font-weight:800;font-size:1.1rem;display:flex;align-items:center;justify-content:center;}
@@ -366,19 +342,15 @@ hr{border-color:var(--border) !important;}
 .pill{display:inline-block;padding:3px 11px;border-radius:999px;font-size:.78rem;font-weight:650;}
 .pill.green{background:var(--ok-soft);color:var(--ok);}
 .pill.amber{background:var(--warn-soft);color:var(--warn);}
-.pill.red{background:var(--err-soft);color:var(--err);}
 .pill.blue{background:var(--primary-soft);color:var(--primary);}
-.pill.gray{background:#EEF1F6;color:#4B5563;}
 .info-row{display:flex;gap:14px;padding:.62rem 0;border-bottom:1px solid #EFF2F8;}
 .info-row:last-child{border-bottom:none;}
 .info-label{width:112px;flex:0 0 112px;color:var(--muted);font-size:.86rem;}
 .info-value{color:var(--text);font-weight:520;word-break:break-word;}
 .mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:.95rem;}
-.card-box{background:#F7F9FD;border:1px solid var(--border);border-radius:14px;padding:.9rem 1rem .4rem 1rem;}
-.card-box .cb-label{font-size:.78rem;font-weight:700;letter-spacing:.05em;color:var(--muted);margin-bottom:.3rem;}
-.card-box .cb-zone{font-size:.84rem;color:var(--muted);margin:.1rem 0 .5rem 0;}
+.card-box{background:#F7F9FD;border:1px solid var(--border);border-radius:14px;padding:.8rem 1rem .6rem 1rem;margin-bottom:.3rem;}
+.card-box .cb-label{font-size:.78rem;font-weight:700;letter-spacing:.05em;color:var(--muted);}
 
-/* ---------- Banner & empty state ---------- */
 .banner{border-radius:14px;padding:.95rem 1.2rem;margin:.2rem 0 1rem 0;font-weight:600;display:flex;gap:10px;align-items:center;}
 .banner.ok{background:var(--ok-soft);color:var(--ok);}
 .banner.err{background:var(--err-soft);color:var(--err);}
@@ -386,7 +358,6 @@ hr{border-color:var(--border) !important;}
   border:1px dashed #CBD5E6;border-radius:16px;}
 .empty-state .es-icon{font-size:2.2rem;margin-bottom:.3rem;}
 
-/* ---------- Stepper upload ---------- */
 .stepper{display:flex;align-items:center;gap:10px;margin:0 0 1.3rem 0;flex-wrap:wrap;}
 .step{display:flex;align-items:center;gap:9px;color:#9AA3B2;font-weight:600;font-size:.92rem;}
 .step .dot{width:28px;height:28px;border-radius:50%;background:#E5E9F2;color:#6B7280;
@@ -397,7 +368,6 @@ hr{border-color:var(--border) !important;}
 .step.done .dot{background:var(--ok);color:#fff;}
 .step-line{flex:0 0 36px;height:2px;background:#DDE3EE;}
 
-/* ---------- Login ---------- */
 .login-brand{text-align:center;margin:3.2rem 0 1.4rem 0;}
 .login-brand .brand-logo{margin:0 auto 1rem auto;width:64px;height:64px;font-size:1.7rem;border-radius:18px;}
 .login-brand .lb-title{font-size:1.65rem;font-weight:780;color:var(--text);}
@@ -413,7 +383,6 @@ hr{border-color:var(--border) !important;}
 
 
 def compact(markup: str) -> str:
-    """Hilangkan indentasi agar HTML tidak dianggap code-block oleh Markdown."""
     return "".join(line.strip() for line in markup.splitlines())
 
 
@@ -430,7 +399,6 @@ def page_header(icon: str, title: str, subtitle: str):
 
 
 def stretch(fn, *args, **kwargs):
-    """Lebar penuh yang kompatibel lintas versi Streamlit (width='stretch' vs use_container_width)."""
     try:
         return fn(*args, width="stretch", **kwargs)
     except Exception:
@@ -444,17 +412,6 @@ def initials(name: str) -> str:
     return (parts[0][0] + (parts[1][0] if len(parts) > 1 else "")).upper()
 
 
-def status_pill(status: str) -> str:
-    s = (status or "").strip().upper()
-    if s == "VALID":
-        cls = "green"
-    elif s in {"INVALID", "BLOCKED", "EXPIRED", "NONAKTIF", "NON AKTIF"}:
-        cls = "red"
-    else:
-        cls = "amber"
-    return f'<span class="pill {cls}">Status: {esc(s or "-")}</span>'
-
-
 def info_row(label: str, value_html: str) -> str:
     return f'<div class="info-row"><div class="info-label">{label}</div><div class="info-value">{value_html}</div></div>'
 
@@ -466,13 +423,13 @@ def render_member_card(row, norm_p: str, norm_e: str, idx: int, privacy_mode: bo
 
     if norm_p and norm_e:
         if phone_match and email_match:
-            match_pill = '<span class="pill green">Cocok: No. HP &amp; Email</span>'
+            match_pill = '<span class="pill green">Cocok: No. Telp &amp; Email</span>'
         elif phone_match:
-            match_pill = '<span class="pill amber">Cocok No. HP saja (email berbeda)</span>'
+            match_pill = '<span class="pill amber">Cocok No. Telp saja (email berbeda)</span>'
         else:
-            match_pill = '<span class="pill amber">Cocok Email saja (No. HP berbeda)</span>'
+            match_pill = '<span class="pill amber">Cocok Email saja (No. Telp berbeda)</span>'
     elif ph_partial:
-        match_pill = '<span class="pill blue">Cocok sebagian (awalan No. HP)</span>'
+        match_pill = '<span class="pill blue">Cocok sebagian (awalan No. Telp)</span>'
     else:
         match_pill = '<span class="pill green">Terverifikasi</span>'
 
@@ -480,16 +437,14 @@ def render_member_card(row, norm_p: str, norm_e: str, idx: int, privacy_mode: bo
     p2 = row["phone_secondary"] or ""
     em = row["email"] or ""
     if privacy_mode:
-        p1, p2, em = mask_phone(p1) if p1 else "", mask_phone(p2) if p2 else "", mask_email(em) if em else ""
+        p1 = mask_phone(p1) if p1 else ""
+        p2 = mask_phone(p2) if p2 else ""
+        em = mask_email(em) if em else ""
 
     phone_html = f'<span class="mono">{esc(p1) or "-"}</span>'
     if p2:
         phone_html += f' &nbsp;/&nbsp; <span class="mono">{esc(p2)}</span>'
     email_html = f'<span class="mono">{esc(em)}</span>' if em else "-"
-
-    address = row["address"] or ""
-    addr_short = (address[:70] + "…") if len(address) > 70 else address
-    location = " — ".join(x for x in [row["city"] or "", addr_short] if x) or "-"
 
     with st.container(border=True):
         st.markdown(compact(f"""
@@ -497,42 +452,41 @@ def render_member_card(row, norm_p: str, norm_e: str, idx: int, privacy_mode: bo
                 <div class="avatar">{esc(initials(row['full_name']))}</div>
                 <div>
                     <div class="member-name">{esc(row['full_name'])}</div>
-                    <div class="pill-row">{match_pill}{status_pill(row['status'])}
-                        <span class="pill gray">Reg: {esc(row['reg_date']) or '-'}</span></div>
+                    <div class="pill-row">{match_pill}</div>
                 </div>
             </div>"""), unsafe_allow_html=True)
 
         c_info, c_card = st.columns([3, 2], gap="large")
         with c_info:
             st.markdown(
-                info_row("📞 No. HP", phone_html)
-                + info_row("✉️ Email", email_html)
-                + info_row("📍 Lokasi", esc(location)),
+                info_row("📞 No. Telp", phone_html)
+                + info_row("✉️ Email", email_html),
                 unsafe_allow_html=True,
             )
         with c_card:
-            st.markdown('<div class="card-box"><div class="cb-label">NOMOR KARTU JLC</div>'
-                        f'<div class="cb-zone">Cabang/Zona: {esc(row["zone_name"]) or "-"}</div></div>',
+            st.markdown('<div class="card-box"><div class="cb-label">NOMOR KARTU JLC</div></div>',
                         unsafe_allow_html=True)
             st.code(row["card_no"], language=None)
             st.caption("Klik ikon di kanan kotak untuk menyalin nomor kartu.")
 
-        with st.expander("✏️ Perbarui No. HP / Email member ini"):
+        with st.expander("✏️ Perbarui Nama / No. Telp / Email member ini"):
             with st.form(f"update_form_{row['card_no']}_{idx}"):
-                u1, u2 = st.columns(2)
-                new_p = u1.text_input("No. HP Baru", value=row["phone_primary"] or "")
-                new_e = u2.text_input("Email Baru", value=row["email"] or "")
-                if st.form_submit_button("Simpan Perubahan Kontak"):
+                u1, u2, u3 = st.columns(3)
+                new_name = u1.text_input("Nama", value=row["full_name"] or "")
+                new_p = u2.text_input("No. Telp Baru", value=row["phone_primary"] or "")
+                new_e = u3.text_input("Email Baru", value=row["email"] or "")
+                if st.form_submit_button("Simpan Perubahan"):
+                    nn_ = clean_text(new_name).upper() or row["full_name"]
                     np_, ne_ = normalize_phone(new_p), normalize_email(new_e)
                     conn = get_connection()
                     conn.execute(
-                        "UPDATE members SET phone_primary = ?, email = ?, updated_at = ? WHERE card_no = ?",
-                        (np_, ne_, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), row["card_no"]),
+                        "UPDATE members SET full_name = ?, phone_primary = ?, email = ?, updated_at = ? WHERE card_no = ?",
+                        (nn_, np_, ne_, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), row["card_no"]),
                     )
                     conn.commit()
                     conn.close()
                     st.session_state.search = (np_, ne_)
-                    st.session_state.flash = f"Kontak **{row['full_name']}** berhasil diperbarui."
+                    st.session_state.flash = f"Data **{nn_}** berhasil diperbarui."
                     st.rerun()
 
 
@@ -613,7 +567,7 @@ with st.sidebar:
     privacy_mode = st.toggle(
         "Mode Privasi Layar",
         value=False,
-        help="Samarkan sebagian nomor HP & email saat layar terlihat pelanggan",
+        help="Samarkan sebagian nomor telp & email saat layar terlihat pelanggan",
     )
     if privacy_mode:
         st.markdown('<div class="privacy-on">🛡️ Data kontak sedang disamarkan</div>', unsafe_allow_html=True)
@@ -687,7 +641,6 @@ if menu == MENU_VERIFY:
         ).fetchall()
         conn.close()
 
-        # Jika ada yang cocok persis dengan nomor lengkap, sembunyikan yang hanya cocok awalan nomor
         if norm_p and any(phone_flags(r, norm_p)[0] for r in rows):
             rows = [r for r in rows if phone_flags(r, norm_p)[0] or email_matches(r["email"], norm_e)]
         truncated = len(rows) > MAX_RESULTS
@@ -717,9 +670,6 @@ if menu == MENU_VERIFY:
                 r3, r4 = st.columns(2, gap="large")
                 reg_phone = r3.text_input("Nomor Telepon", value=norm_p if is_valid_phone(norm_p) else "")
                 reg_email = r4.text_input("Alamat Email", value=norm_e if "@" in norm_e else "")
-                r5, r6 = st.columns(2, gap="large")
-                reg_city = r5.text_input("Kota", value="CKR")
-                reg_addr = r6.text_input("Alamat Singkat")
 
                 if st.form_submit_button("Simpan & Daftarkan Member", type="primary"):
                     if not reg_name.strip() or not reg_card.strip():
@@ -734,11 +684,6 @@ if menu == MENU_VERIFY:
                             "phone_primary": normalize_phone(reg_phone),
                             "phone_secondary": "",
                             "email": normalize_email(reg_email),
-                            "city": clean_text(reg_city).upper(),
-                            "address": clean_text(reg_addr).upper(),
-                            "zone_name": "CABANG UTAMA",
-                            "status": "VALID",
-                            "reg_date": datetime.now().strftime("%d-%b-%y").upper(),
                             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                         }])
                         upsert_members(new_df)
@@ -757,7 +702,7 @@ if menu == MENU_VERIFY:
 # ==========================================
 elif menu == MENU_UPLOAD:
     page_header("📤", "Import Data Member via CSV",
-                "Unggah file export JLC. Sistem membersihkan data sebelum disimpan.")
+                "Unggah file export JLC. Sistem otomatis mengambil No. Kartu, Nama, No. Telp, dan Email.")
 
     stepper_ph = st.empty()
     step = 1
@@ -766,7 +711,7 @@ elif menu == MENU_UPLOAD:
     with st.expander("ℹ️ Apa saja yang dibersihkan otomatis?"):
         st.markdown(
             "- Encoding file (UTF-8 / CP1252 / Latin-1) dan karakter rusak seperti `¿`\n"
-            "- Format nomor HP distandarkan ke `08…` (dari `+62`, `62`, `8`, dll.)\n"
+            "- Format nomor telp distandarkan ke `08…` (dari `+62`, `62`, `8`, dll.)\n"
             "- Nomor dipulihkan dari kolom *Mobile Phone* bila kolom *Phone* rusak\n"
             "- Email dibersihkan dari tab/spasi tersembunyi dan diubah ke huruf kecil\n"
             "- Duplikat nomor kartu digabung (data terakhir yang dipakai)"
@@ -785,18 +730,20 @@ elif menu == MENU_UPLOAD:
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Siap Diimpor", f"{len(clean_df):,}", help="Jumlah baris unik setelah pembersihan")
-            m2.metric("No. HP Dirapikan", f"{stats['phone_fixed']:,}", help="Format nomor HP yang distandarkan")
+            m2.metric("No. Telp Dirapikan", f"{stats['phone_fixed']:,}", help="Format nomor telp yang distandarkan")
             m3.metric("Dipulihkan", f"{stats['recovered_from_mobile']:,}", help="Nomor diambil dari kolom Mobile Phone")
             m4.metric("Perlu Dicek", f"{stats['invalid_both']:,}", help="Baris tanpa kontak valid")
 
             st.markdown("#### Pratinjau hasil (10 baris pertama)")
             stretch(
                 st.dataframe,
-                clean_df[["card_no", "full_name", "phone_primary", "phone_secondary", "email", "city", "status"]].head(10),
+                clean_df[["card_no", "full_name", "phone_primary", "email"]].head(10),
                 hide_index=True,
                 column_config={
-                    "card_no": "No. Kartu", "full_name": "Nama", "phone_primary": "No. HP",
-                    "phone_secondary": "No. HP 2", "email": "Email", "city": "Kota", "status": "Status",
+                    "card_no": "No. Kartu",
+                    "full_name": "Nama",
+                    "phone_primary": "No. Telp",
+                    "email": "Email",
                 },
             )
 
@@ -804,7 +751,7 @@ elif menu == MENU_UPLOAD:
             if st.button("🚀 Simpan / Update ke Database Sekarang", type="primary"):
                 with st.spinner("Menyimpan ke database…"):
                     saved_count = upsert_members(clean_df)
-                step = 4  # semua langkah selesai
+                step = 4
                 st.success(f"Berhasil menyimpan/memperbarui **{saved_count:,}** data member ke database.")
             stepper_ph.markdown(render_stepper(3 if step == 2 else 4), unsafe_allow_html=True)
         except Exception as e:
@@ -814,10 +761,13 @@ elif menu == MENU_UPLOAD:
 # HALAMAN 3: DATABASE MEMBER
 # ==========================================
 elif menu == MENU_DB:
-    page_header("📋", "Daftar Seluruh Member JLC", "Cari, tinjau, dan unduh data member yang sudah bersih.")
+    page_header("📋", "Daftar Seluruh Member JLC", "Cari, tinjau, dan unduh data member (No. Kartu, Nama, No. Telp, Email).")
 
     conn = get_connection()
-    df_all = pd.read_sql_query("SELECT * FROM members ORDER BY updated_at DESC", conn)
+    df_all = pd.read_sql_query(
+        "SELECT card_no, full_name, phone_primary, phone_secondary, email, updated_at FROM members ORDER BY updated_at DESC",
+        conn
+    )
     conn.close()
 
     if df_all.empty:
@@ -833,15 +783,12 @@ elif menu == MENU_DB:
 
         k1, k2, k3, k4 = st.columns(4)
         k1.metric("Total Member", f"{len(df_all):,}")
-        k2.metric("Punya No. HP", f"{with_phone:,}")
+        k2.metric("Punya No. Telp", f"{with_phone:,}")
         k3.metric("Punya Email", f"{with_email:,}")
         k4.metric("Pembaruan Terakhir", last_upd)
 
         st.markdown("<div style='height:.6rem'></div>", unsafe_allow_html=True)
-        f1, f2 = st.columns([3, 1], gap="large")
-        filter_text = f1.text_input("Cari member", placeholder="Nama, No. Kartu, No. HP, atau Email")
-        statuses = ["Semua"] + sorted([s for s in df_all["status"].dropna().unique() if s])
-        status_pick = f2.selectbox("Status", statuses)
+        filter_text = st.text_input("Cari member", placeholder="No. Kartu, Nama, No. Telp, atau Email")
 
         df_show = df_all
         if filter_text:
@@ -850,15 +797,12 @@ elif menu == MENU_DB:
             for col in ["full_name", "card_no", "phone_primary", "phone_secondary", "email"]:
                 mask |= df_all[col].fillna("").str.contains(ft, case=False, regex=False)
             df_show = df_show[mask]
-        if status_pick != "Semua":
-            df_show = df_show[df_show["status"] == status_pick]
 
         st.caption(f"Menampilkan **{len(df_show):,}** dari **{len(df_all):,}** member")
 
-        df_view = df_show.copy()
+        df_view = df_show[["card_no", "full_name", "phone_primary", "email"]].copy()
         if privacy_mode:
             df_view["phone_primary"] = df_view["phone_primary"].fillna("").map(lambda x: mask_phone(x) if x else "")
-            df_view["phone_secondary"] = df_view["phone_secondary"].fillna("").map(lambda x: mask_phone(x) if x else "")
             df_view["email"] = df_view["email"].fillna("").map(lambda x: mask_email(x) if x else "")
 
         stretch(
@@ -867,14 +811,20 @@ elif menu == MENU_DB:
             height=460,
             hide_index=True,
             column_config={
-                "card_no": "No. Kartu", "full_name": "Nama", "phone_primary": "No. HP",
-                "phone_secondary": "No. HP 2", "email": "Email", "city": "Kota",
-                "address": "Alamat", "zone_name": "Zona", "status": "Status",
-                "reg_date": "Tgl Daftar", "updated_at": "Diperbarui",
+                "card_no": "No. Kartu",
+                "full_name": "Nama",
+                "phone_primary": "No. Telp",
+                "email": "Email",
             },
         )
 
-        csv_export = df_show.to_csv(index=False).encode("utf-8")
+        df_export = df_show[["card_no", "full_name", "phone_primary", "email"]].rename(columns={
+            "card_no": "No. Kartu",
+            "full_name": "Nama",
+            "phone_primary": "No. Telp",
+            "email": "Email",
+        })
+        csv_export = df_export.to_csv(index=False).encode("utf-8")
         st.download_button(
             label="📥 Download Data Bersih (CSV)",
             data=csv_export,
